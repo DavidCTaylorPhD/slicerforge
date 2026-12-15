@@ -60,7 +60,7 @@ const App: React.FC = () => {
   const [isPlaying, setIsPlaying] = useState(false);
   const playIntervalRef = useRef<number | null>(null);
 
-  // PWA Installation State
+  // PWA Installation & Modal State
   const [showUserGuide, setShowUserGuide] = useState(false);
   const [showWelcome, setShowWelcome] = useState(false);
 
@@ -789,6 +789,17 @@ const App: React.FC = () => {
             )}
         </div>
       </div>
+
+      {/* Floating Feedback Button */}
+      <a
+        href="https://docs.google.com/forms/d/e/1FAIpQLSfhCyMWW89U02KvXu6PIZ5onNz-oS3_xJFLZekYxoLaeeYsJA/viewform"
+        target="_blank"
+        rel="noopener noreferrer"
+        className="fixed bottom-5 right-5 z-[9999] inline-flex items-center gap-1.5 rounded-full bg-blue-600 hover:bg-blue-500 text-white px-[18px] py-[10px] text-sm font-semibold shadow-lg transition-colors"
+      >
+        <span aria-hidden="true">💬</span>
+        <span>Give Feedback</span>
+      </a>
     </div>
   );
 };

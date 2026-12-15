@@ -222,19 +222,18 @@ const SliceRenderer = ({ slices, axis, visibleCount, useExtrusion, material }: {
                      return (
                          <group key={slice.id} position={position} rotation={rotation}>
                              {slice.contours.map((contour, ci) => {
+                                 if (contour.length < 3) return null;
                                  const shape = new THREE.Shape();
                                  const get2D = (v: THREE.Vector3) => {
                                      if (axis === Axis.Z) return {x: v.x, y: v.y};
-                                     if (axis === Axis.Y) return {x: v.x, y: -v.z}; // Flip Z to match screen Y?
-                                     return {x: -v.z, y: v.y}; // Axis X
+                                     if (axis === Axis.Y) return {x: v.x, y: -v.z};
+                                     return {x: -v.z, y: v.y};
                                  };
                                  
-                                 if(contour.length > 0) {
-                                    const pts = contour.map(p => get2D(p));
-                                    shape.moveTo(pts[0].x, pts[0].y);
-                                    pts.slice(1).forEach(p => shape.lineTo(p.x, p.y));
-                                    shape.closePath();
-                                 }
+                                 const pts = contour.map(p => get2D(p));
+                                 shape.moveTo(pts[0].x, pts[0].y);
+                                 pts.slice(1).forEach(p => shape.lineTo(p.x, p.y));
+                                 shape.closePath();
                                  
                                  return (
                                      <mesh key={ci}>
@@ -276,7 +275,10 @@ const SceneContent = ({ file, geometry, onModelLoaded, onError, slices, sliceAxi
 
   return (
     <>
-       <Stage intensity={0.5} environment="city" adjustCamera={!showSlicesOnly}>
+       <hemisphereLight args={['#e2e8f0', '#334155', 0.7]} />
+       <directionalLight position={[60, 100, 60]} intensity={0.9} />
+       <directionalLight position={[-60, -40, -60]} intensity={0.35} />
+       <Stage intensity={0.5} environment={null} adjustCamera={!showSlicesOnly}>
           <group rotation={[-Math.PI / 2, 0, 0]}>
               {/* 1. Solid Model */}
               {!isAssembly && !showSlicesOnly && (
@@ -315,13 +317,51 @@ const SceneContent = ({ file, geometry, onModelLoaded, onError, slices, sliceAxi
   );
 };
 
+class ViewerErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; message: string }
+> {
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(err: unknown) {
+    return {
+      hasError: true,
+      message: err instanceof Error ? err.message : '3D viewport failed to initialize.',
+    };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="w-full h-full bg-slate-900 flex flex-col items-center justify-center p-6 text-center space-y-3">
+          <p className="text-sm font-semibold text-rose-300">Unable to render 3D viewport</p>
+          <p className="text-xs text-slate-400 max-w-md">{this.state.message}</p>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, message: '' })}
+            className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium rounded-lg transition-colors"
+          >
+            Retry 3D View
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export const Viewer3D: React.FC<Viewer3DProps> = (props) => {
   return (
     <div className="w-full h-full bg-slate-900 relative" data-slicer-3d-canvas="true">
-      <Canvas shadows camera={{ position: [0, 0, 150], fov: 50 }} gl={{ localClippingEnabled: true, preserveDrawingBuffer: true }}>
-        <SceneContent {...props} />
-        <OrbitControls makeDefault />
-      </Canvas>
+      <ViewerErrorBoundary>
+        <Canvas shadows camera={{ position: [0, 0, 150], fov: 50 }} gl={{ localClippingEnabled: true, preserveDrawingBuffer: true }}>
+          <SceneContent {...props} />
+          <OrbitControls makeDefault />
+        </Canvas>
+      </ViewerErrorBoundary>
     </div>
   );
 };
