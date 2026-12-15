@@ -3,6 +3,33 @@ import { Sheet, Axis, Slice, SubtractiveConfig, HoldingTab, PlacedSlice } from '
 import { getClippedSegments, getVisualCenter, Point2D, Segment2D } from './modifier';
 import { classifySliceContours, computeOffsetPoly } from './vectorHealth';
 import { jsPDF } from "jspdf";
+import JSZip from "jszip";
+
+export interface GCodeOptions {
+    machineMode: 'laser' | 'cnc';
+    feedRate: number;
+    plungeRate: number;
+    travelSpeed: number;
+    laserPower: number;
+    scorePower: number;
+    safeZ: number;
+    cutDepth: number;
+}
+
+export const DEFAULT_GCODE_OPTIONS: GCodeOptions = {
+    machineMode: 'laser',
+    feedRate: 1200,
+    plungeRate: 300,
+    travelSpeed: 3000,
+    laserPower: 1000,
+    scorePower: 250,
+    safeZ: 5,
+    cutDepth: 3.2
+};
+
+const formatPartLabel = (id: number): string => {
+    return Number.isInteger(id) ? String(id + 1) : parseFloat(id.toFixed(2)).toString();
+};
 
 export const downloadFile = (content: string | Blob, filename: string, mimeType: string) => {
     // If content is already a blob (e.g. PDF), use it directly
@@ -486,8 +513,7 @@ export const generateSVG = (sheets: Sheet[], slices: Slice[], axis: Axis, unit: 
                     const alignPath = `M ${cx-mark} ${cy} L ${cx+mark} ${cy} M ${cx} ${cy-mark} L ${cx} ${cy+mark}`;
                     svg += `<path d="${alignPath}" class="align" />`;
 
-                    let label = item.id.toString();
-                    if (!Number.isInteger(item.id)) label = parseFloat(item.id.toFixed(2)).toString();
+                    const label = formatPartLabel(item.id);
                     const fontSize = calculateFontSizeFromRadius(radius, label);
                     if (fontSize > 0.5) {
                         svg += `<text x="${cx}" y="${cy}" font-size="${fontSize}" class="label">${label}</text>`;
@@ -672,8 +698,7 @@ export const generateDXF = (sheets: Sheet[], slices: Slice[], axis: Axis, subtra
                          radius = Math.min(rotDims.width, rotDims.height) / 4;
                     }
 
-                    let label = item.id.toString();
-                    if (!Number.isInteger(item.id)) label = parseFloat(item.id.toFixed(2)).toString();
+                    const label = formatPartLabel(item.id);
                     
                     const fontSize = calculateFontSizeFromRadius(radius, label);
                     if (fontSize > 0.5) {
@@ -744,4 +769,208 @@ export const generateDXF = (sheets: Sheet[], slices: Slice[], axis: Axis, subtra
     dxf += "0\nENDSEC\n0\nEOF\n";
     return dxf;
 };
+
+const toMachineXY = (
+    sheetX: number,
+    sheetY: number,
+    sheet: Sheet,
+    origin: SubtractiveConfig['machineOrigin'] | undefined
+): { x: number; y: number } => {
+    const mo = origin || 'bottom-left';
+    if (mo === 'top-left') return { x: sheetX, y: sheetY };
+    if (mo === 'center') return { x: sheetX - sheet.width / 2, y: sheet.height / 2 - sheetY };
+    if (mo === 'top-right') return { x: sheetX - sheet.width, y: sheetY };
+    if (mo === 'bottom-right') return { x: sheetX - sheet.width, y: sheet.height - sheetY };
+    // bottom-left Cartesian
+    return { x: sheetX, y: sheet.height - sheetY };
+};
+
+export const generateGCode = (
+    sheets: Sheet[],
+    slices: Slice[],
+    axis: Axis,
+    unit: 'mm' | 'in',
+    subtractiveConfig?: SubtractiveConfig,
+    gcodeOptions: GCodeOptions = DEFAULT_GCODE_OPTIONS
+): string => {
+    const opts = { ...DEFAULT_GCODE_OPTIONS, ...gcodeOptions };
+    const lines: string[] = [];
+    const mo = subtractiveConfig?.machineOrigin || 'bottom-left';
+    const fmt = (n: number) => n.toFixed(3);
+
+    lines.push(`; Slicer 3D CAM G-Code Export`);
+    lines.push(`; Mode: ${opts.machineMode.toUpperCase()} | Origin: ${mo} | Units: ${unit.toUpperCase()}`);
+    lines.push(unit === 'in' ? 'G20 ; Inches' : 'G21 ; Millimeters');
+    lines.push('G90 ; Absolute positioning');
+    if (opts.machineMode === 'cnc') {
+        lines.push(`G0 Z${fmt(opts.safeZ)} F${opts.travelSpeed} ; Safe Z`);
+    } else {
+        lines.push('M5 ; Laser off');
+    }
+
+    const toolComp = subtractiveConfig?.toolComp;
+    const sortedOps = subtractiveConfig
+        ? [...subtractiveConfig.operations].sort((a, b) => a.order - b.order)
+        : [
+            { id: 'score', enabled: true },
+            { id: 'label', enabled: false },
+            { id: 'inside-cut', enabled: true },
+            { id: 'outside-cut', enabled: true }
+          ];
+
+    const emitPath = (pts: { x: number; y: number }[], closed: boolean, sheet: Sheet, isScore: boolean) => {
+        if (pts.length < 2) return;
+        const startM = toMachineXY(pts[0].x, pts[0].y, sheet, mo);
+        if (opts.machineMode === 'cnc') {
+            lines.push(`G0 Z${fmt(opts.safeZ)} F${opts.travelSpeed}`);
+            lines.push(`G0 X${fmt(startM.x)} Y${fmt(startM.y)}`);
+            const zDepth = isScore ? Math.min(0.4, opts.cutDepth * 0.2) : opts.cutDepth;
+            lines.push(`G1 Z-${fmt(zDepth)} F${opts.plungeRate}`);
+        } else {
+            lines.push('M5');
+            lines.push(`G0 X${fmt(startM.x)} Y${fmt(startM.y)} F${opts.travelSpeed}`);
+            lines.push(`M3 S${isScore ? opts.scorePower : opts.laserPower}`);
+        }
+
+        const feed = isScore ? Math.round(opts.feedRate * 1.25) : opts.feedRate;
+        for (let i = 1; i < pts.length; i++) {
+            const pM = toMachineXY(pts[i].x, pts[i].y, sheet, mo);
+            lines.push(`G1 X${fmt(pM.x)} Y${fmt(pM.y)}${i === 1 ? ` F${feed}` : ''}`);
+        }
+        if (closed) {
+            lines.push(`G1 X${fmt(startM.x)} Y${fmt(startM.y)}`);
+        }
+
+        if (opts.machineMode === 'cnc') {
+            lines.push(`G0 Z${fmt(opts.safeZ)}`);
+        } else {
+            lines.push('M5');
+        }
+    };
+
+    sheets.forEach((sheet, sheetIdx) => {
+        lines.push('');
+        lines.push(`; === SHEET #${sheetIdx + 1} (${sheet.width.toFixed(1)} x ${sheet.height.toFixed(1)} ${unit}) ===`);
+
+        sheet.items.forEach(item => {
+            const transformPoint = (u: number, v: number) => transformItemPoint(u, v, item, 0);
+            const loops = item.contours && item.contours.length > 0 ? item.contours : [];
+            const currentContours2D: Point2D[][] = loops.map(loop =>
+                loop.map(p => {
+                    const p2d = get2DCoord(p, axis);
+                    return { x: p2d.u, y: p2d.v };
+                })
+            );
+            const classified = classifySliceContours(currentContours2D);
+            const itemTabs = (subtractiveConfig?.holdingTabs || []).filter(
+                t => t.sheetId === sheet.id && t.sliceId === item.id
+            );
+
+            lines.push(`; Part #${formatPartLabel(item.id)}`);
+
+            sortedOps.forEach(op => {
+                if (op.enabled === false) return;
+
+                if (op.id === 'score') {
+                    const nextSliceId = Math.floor(item.id) + 1;
+                    const nextSlicesList = slices.filter(s => Math.floor(s.id) === nextSliceId);
+                    if (nextSlicesList.length > 0 && currentContours2D.length > 0) {
+                        const linesToClip: Segment2D[] = [];
+                        nextSlicesList.forEach(nextSlice => {
+                            nextSlice.contours?.forEach(loop => {
+                                if (loop.length < 2) return;
+                                for (let i = 0; i < loop.length; i++) {
+                                    const p1 = get2DCoord(loop[i], axis);
+                                    const p2 = get2DCoord(loop[(i + 1) % loop.length], axis);
+                                    linesToClip.push({ start: { x: p1.u, y: p1.v }, end: { x: p2.u, y: p2.v } });
+                                }
+                            });
+                        });
+                        const clippedLines = getClippedSegments(linesToClip, currentContours2D);
+                        clippedLines.forEach(seg => {
+                            emitPath([transformPoint(seg.start.x, seg.start.y), transformPoint(seg.end.x, seg.end.y)], false, sheet, true);
+                        });
+                    }
+                } else if (op.id === 'inside-cut' || op.id === 'outside-cut') {
+                    const isInsideOp = op.id === 'inside-cut';
+                    const targetClassified = classified.filter(c => c.isHole === isInsideOp);
+                    targetClassified.forEach(c => {
+                        let finalPoly = c.poly;
+                        if (toolComp?.enabled && toolComp.kerfWidth > 0 && toolComp.offsetMode !== 'center') {
+                            const halfKerf = toolComp.kerfWidth / 2;
+                            let offset = halfKerf;
+                            if (toolComp.offsetMode === 'outside' && c.isHole) offset = -halfKerf;
+                            if (toolComp.offsetMode === 'inside' && !c.isHole) offset = -halfKerf;
+                            finalPoly = computeOffsetPoly(c.poly, offset, c.isHole);
+                        }
+                        const sheetPts = finalPoly.map(pt => transformPoint(pt.x, pt.y));
+                        const { polylines, wasSplit } = splitPolygonWithTabs(sheetPts, itemTabs, 0);
+                        if (!wasSplit) {
+                            emitPath(sheetPts, true, sheet, false);
+                        } else {
+                            polylines.forEach(poly => emitPath(poly, false, sheet, false));
+                        }
+                    });
+                }
+            });
+        });
+    });
+
+    lines.push('');
+    lines.push(opts.machineMode === 'cnc' ? `G0 Z${fmt(opts.safeZ)}` : 'M5');
+    lines.push('G0 X0 Y0');
+    lines.push('M2 ; End program');
+    return lines.join('\n');
+};
+
+export const generateCAMZipBundle = async (
+    sheets: Sheet[],
+    slices: Slice[],
+    axis: Axis,
+    unit: 'mm' | 'in',
+    subtractiveConfig?: SubtractiveConfig,
+    gcodeOptions: GCodeOptions = DEFAULT_GCODE_OPTIONS
+): Promise<Blob> => {
+    const zip = new JSZip();
+
+    // Combined multi-sheet files
+    zip.file('all-sheets-combined.svg', generateSVG(sheets, slices, axis, unit, subtractiveConfig));
+    zip.file('all-sheets-combined.dxf', generateDXF(sheets, slices, axis, subtractiveConfig));
+
+    // Per-sheet files (great for batch multi-sheet laser/CNC runs)
+    sheets.forEach((sheet, idx) => {
+        const num = String(idx + 1).padStart(2, '0');
+        const single = [sheet];
+        zip.file(`svg/sheet-${num}.svg`, generateSVG(single, slices, axis, unit, subtractiveConfig));
+        zip.file(`dxf/sheet-${num}.dxf`, generateDXF(single, slices, axis, subtractiveConfig));
+        zip.file(`gcode/sheet-${num}.nc`, generateGCode(single, slices, axis, unit, subtractiveConfig, gcodeOptions));
+    });
+
+    zip.file(
+        'manifest.json',
+        JSON.stringify(
+            {
+                app: 'Slicer 3D',
+                exportedAt: new Date().toISOString(),
+                unit,
+                sliceAxis: axis,
+                sheetCount: sheets.length,
+                machineOrigin: subtractiveConfig?.machineOrigin || 'bottom-left',
+                holdingTabCount: subtractiveConfig?.holdingTabs?.length || 0,
+                sheets: sheets.map((s, idx) => ({
+                    sheetNumber: idx + 1,
+                    width: s.width,
+                    height: s.height,
+                    partCount: s.items.length,
+                    partIds: s.items.map(it => formatPartLabel(it.id)),
+                })),
+            },
+            null,
+            2
+        )
+    );
+
+    return zip.generateAsync({ type: 'blob' });
+};
+
 

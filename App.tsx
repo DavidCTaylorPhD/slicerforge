@@ -65,16 +65,26 @@ const App: React.FC = () => {
   const [showWelcome, setShowWelcome] = useState(false);
 
   useEffect(() => {
-    // FORCE SHOW for this session so the user can see it
-    setShowWelcome(true);
-    
-    // Optional: Reset storage for future natural launches
-    // localStorage.removeItem('sliceforge_welcome_seen');
+    try {
+      const seen =
+        localStorage.getItem('slicer3d_welcome_seen') === 'true' ||
+        localStorage.getItem('sliceforge_welcome_seen') === 'true';
+      if (!seen) {
+        setShowWelcome(true);
+      }
+    } catch {
+      setShowWelcome(true);
+    }
   }, []);
 
   const handleCloseWelcome = () => {
     setShowWelcome(false);
-    localStorage.setItem('sliceforge_welcome_seen', 'true');
+    try {
+      localStorage.setItem('slicer3d_welcome_seen', 'true');
+      localStorage.setItem('sliceforge_welcome_seen', 'true');
+    } catch {
+      // Ignore storage errors
+    }
   };
 
   const updateMaterial = useCallback((material: MaterialSettings) => {
@@ -782,6 +792,7 @@ const App: React.FC = () => {
                         scale={1.5} 
                         material={state.material}
                         onUpdateSlices={(newSlices) => setAppState(prev => ({ ...prev, slices: newSlices }))}
+                        onUpdateSheets={setSheets}
                         onReNest={handleReNest}
                         nestingMetrics={nestingMetrics}
                     />

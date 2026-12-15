@@ -34,9 +34,26 @@ import {
   Scissors,
   Boxes,
   Puzzle,
-  MousePointer
+  MousePointer,
+  Archive,
+  Terminal,
+  RotateCw,
+  ArrowUp,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  X
 } from 'lucide-react';
-import { generateSVG, generateDXF, generatePDF, downloadFile } from '../utils/exporter';
+import {
+  generateSVG,
+  generateDXF,
+  generatePDF,
+  generateGCode,
+  generateCAMZipBundle,
+  DEFAULT_GCODE_OPTIONS,
+  GCodeOptions,
+  downloadFile
+} from '../utils/exporter';
 import { getClippedSegments, getVisualCenter, Point2D, Segment2D } from '../utils/modifier';
 import { 
   inspectVectorHealth, 
@@ -72,6 +89,7 @@ interface SheetViewerProps {
   unit?: 'mm' | 'in';
   material?: MaterialSettings;
   onUpdateSlices?: (newSlices: Slice[]) => void;
+  onUpdateSheets?: (newSheets: Sheet[]) => void;
   onReNest?: (settings?: Partial<NestingSettings>) => Promise<void>;
   nestingMetrics?: NestingMetrics;
 }
@@ -90,6 +108,7 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
   unit = 'mm',
   material,
   onUpdateSlices,
+  onUpdateSheets,
   onReNest,
   nestingMetrics
 }) => {
@@ -132,8 +151,16 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
   const [isJointProcessing, setIsJointProcessing] = useState<boolean>(false);
 
   // Active Modals
-  const [activeModal, setActiveModal] = useState<'health' | 'operations' | 'kerf' | 'origin' | 'tabs' | 'nesting' | 'joints' | null>(null);
+  const [activeModal, setActiveModal] = useState<'health' | 'operations' | 'kerf' | 'origin' | 'tabs' | 'nesting' | 'joints' | 'gcode' | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Interactive Part Selection & Nudging
+  const [selectedPart, setSelectedPart] = useState<{ sheetId: number; sliceId: number } | null>(null);
+  const [nudgeStep, setNudgeStep] = useState<number>(2);
+
+  // G-Code Export Options
+  const [gcodeOptions, setGcodeOptions] = useState<GCodeOptions>(DEFAULT_GCODE_OPTIONS);
+  const [isZipExporting, setIsZipExporting] = useState<boolean>(false);
 
   // Mouse coordinate tracker relative to Machine Zero
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number; sheetIndex: number } | null>(null);
@@ -419,33 +446,106 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
     setHoveredExistingTab(null);
   };
 
-  const handleCanvasClick = (e: React.MouseEvent<HTMLElement>) => {
-    if (!isTabToolActive) return;
+  const nudgeSelectedPart = (dx: number, dy: number, rotateDelta: number = 0) => {
+    if (!selectedPart || !onUpdateSheets) return;
+    const updated = sheets.map(sheet => {
+      if (sheet.id !== selectedPart.sheetId) return sheet;
+      return {
+        ...sheet,
+        items: sheet.items.map(item => {
+          if (item.id !== selectedPart.sliceId) return item;
+          const nextRotation = rotateDelta ? ((item.rotation || 0) + rotateDelta) % (Math.PI * 2) : (item.rotation || 0);
+          const angle = nextRotation;
+          const rotW = item.bounds.width * Math.abs(Math.cos(angle)) + item.bounds.height * Math.abs(Math.sin(angle));
+          const rotH = item.bounds.width * Math.abs(Math.sin(angle)) + item.bounds.height * Math.abs(Math.cos(angle));
+          const maxX = Math.max(0, sheet.width - rotW);
+          const maxY = Math.max(0, sheet.height - rotH);
+          const nextX = Math.max(0, Math.min(maxX, item.x + dx));
+          const nextY = Math.max(0, Math.min(maxY, item.y + dy));
+          return { ...item, x: nextX, y: nextY, rotation: nextRotation };
+        })
+      };
+    });
+    onUpdateSheets(updated);
+  };
 
-    if (hoveredExistingTab) {
-      setHoldingTabs(prev => prev.filter(t => t.id !== hoveredExistingTab.id));
-      setHoveredExistingTab(null);
-      showToast('Removed holding tab');
+  useEffect(() => {
+    if (!selectedPart || isTabToolActive || activeModal !== null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); nudgeSelectedPart(-nudgeStep, 0); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); nudgeSelectedPart(nudgeStep, 0); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); nudgeSelectedPart(0, -nudgeStep); }
+      else if (e.key === 'ArrowDown') { e.preventDefault(); nudgeSelectedPart(0, nudgeStep); }
+      else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); nudgeSelectedPart(0, 0, Math.PI / 2); }
+      else if (e.key === 'Escape') { setSelectedPart(null); }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
+  const handleCanvasClick = (e: React.MouseEvent<HTMLElement>) => {
+    if (isTabToolActive) {
+      if (hoveredExistingTab) {
+        setHoldingTabs(prev => prev.filter(t => t.id !== hoveredExistingTab.id));
+        setHoveredExistingTab(null);
+        showToast('Removed holding tab');
+        return;
+      }
+
+      if (hoveredTabPoint) {
+        const newTab: HoldingTab = {
+          id: `tab-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
+          sliceId: hoveredTabPoint.sliceId,
+          sheetId: hoveredTabPoint.sheetId,
+          sheetX: hoveredTabPoint.sheetX,
+          sheetY: hoveredTabPoint.sheetY,
+          localX: hoveredTabPoint.localX,
+          localY: hoveredTabPoint.localY,
+          width: tabSettings.tabWidth,
+          contourIndex: hoveredTabPoint.contourIndex,
+          segmentIndex: hoveredTabPoint.segmentIndex,
+          t: hoveredTabPoint.t
+        };
+        setHoldingTabs(prev => [...prev, newTab]);
+        showToast(`Added holding tab (${tabSettings.tabWidth}mm bridge)`);
+      }
       return;
     }
 
-    if (hoveredTabPoint) {
-      const newTab: HoldingTab = {
-        id: `tab-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-        sliceId: hoveredTabPoint.sliceId,
-        sheetId: hoveredTabPoint.sheetId,
-        sheetX: hoveredTabPoint.sheetX,
-        sheetY: hoveredTabPoint.sheetY,
-        localX: hoveredTabPoint.localX,
-        localY: hoveredTabPoint.localY,
-        width: tabSettings.tabWidth,
-        contourIndex: hoveredTabPoint.contourIndex,
-        segmentIndex: hoveredTabPoint.segmentIndex,
-        t: hoveredTabPoint.t
-      };
-      setHoldingTabs(prev => [...prev, newTab]);
-      showToast(`Added holding tab (${tabSettings.tabWidth}mm bridge)`);
+    // Select placed part on sheet for interactive nudging/rotation
+    const canvas = canvasRef.current;
+    if (!canvas || sheets.length === 0) return;
+    const rect = canvas.getBoundingClientRect();
+    const clientX = e.clientX - rect.left;
+    const clientY = e.clientY - rect.top;
+    const margin = 20;
+    let accumY = margin;
+
+    for (let i = 0; i < sheets.length; i++) {
+      const sheet = sheets[i];
+      const sheetW = sheet.width * viewScale;
+      const sheetH = sheet.height * viewScale;
+      if (clientX >= margin && clientX <= margin + sheetW && clientY >= accumY && clientY <= accumY + sheetH) {
+        const localX = (clientX - margin) / viewScale;
+        const localY = (clientY - accumY) / viewScale;
+        // Check parts in reverse draw order (smallest/topmost bounding match)
+        const hit = [...sheet.items].reverse().find(item => {
+          const angle = item.rotation || 0;
+          const rotW = item.bounds.width * Math.abs(Math.cos(angle)) + item.bounds.height * Math.abs(Math.sin(angle));
+          const rotH = item.bounds.width * Math.abs(Math.sin(angle)) + item.bounds.height * Math.abs(Math.cos(angle));
+          return localX >= item.x && localX <= item.x + rotW && localY >= item.y && localY <= item.y + rotH;
+        });
+        if (hit) {
+          setSelectedPart({ sheetId: sheet.id, sliceId: hit.id });
+        } else {
+          setSelectedPart(null);
+        }
+        return;
+      }
+      accumY += sheetH + margin;
     }
+    setSelectedPart(null);
   };
 
   // Main Canvas Drawing Routine
@@ -526,6 +626,21 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
       const classified = classifySliceContours(contours2D);
       const outer = classified.filter(c => !c.isHole).map(c => c.poly);
       const holes = classified.filter(c => c.isHole).map(c => c.poly);
+
+      const isPartSelected = selectedPart?.sheetId === sheet.id && selectedPart?.sliceId === item.id;
+      if (isPartSelected) {
+        const angle = item.rotation || 0;
+        const rotW = item.bounds.width * Math.abs(Math.cos(angle)) + item.bounds.height * Math.abs(Math.sin(angle));
+        const rotH = item.bounds.width * Math.abs(Math.sin(angle)) + item.bounds.height * Math.abs(Math.cos(angle));
+        ctx.save();
+        ctx.strokeStyle = '#38bdf8';
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 3]);
+        ctx.fillRect(item.x * viewScale, item.y * viewScale, rotW * viewScale, rotH * viewScale);
+        ctx.strokeRect(item.x * viewScale, item.y * viewScale, rotW * viewScale, rotH * viewScale);
+        ctx.restore();
+      }
 
       ctx.save();
 
@@ -715,8 +830,10 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
         ctx.lineTo(cx, cy + armLen);
         ctx.stroke();
 
-        // Layer Label Text
-        const label = `${item.id + 1}`;
+        // Layer Label Text (consistent with SVG/DXF/G-code exporters)
+        const label = Number.isInteger(item.id)
+          ? `${item.id + 1}`
+          : parseFloat(item.id.toFixed(2)).toString();
         if (safeRadius * viewScale > 6) {
           const widthConstraint = (safeRadius * 1.5 * viewScale) / (label.length * 0.65);
           const heightConstraint = safeRadius * 1.5 * viewScale;
@@ -855,7 +972,8 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
     hoveredTabPoint,
     hoveredExistingTab,
     tabSettings,
-    jointConfig
+    jointConfig,
+    selectedPart
   ]);
 
   const handleExportSVG = () => {
@@ -872,6 +990,27 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
 
   const handleExportPDF = () => {
     generatePDF(sheets, slices, axis, unit);
+  };
+
+  const handleExportGCode = () => {
+    const gcode = generateGCode(sheets, slices, axis, unit, subtractiveConfig, gcodeOptions);
+    downloadFile(gcode, `slicer-3d-${gcodeOptions.machineMode}.nc`, 'text/plain');
+    showToast(`Exported ${gcodeOptions.machineMode.toUpperCase()} G-Code (.nc) with ${holdingTabs.length} holding tab breaks!`);
+  };
+
+  const handleExportZip = async () => {
+    if (isZipExporting) return;
+    setIsZipExporting(true);
+    try {
+      const blob = await generateCAMZipBundle(sheets, slices, axis, unit, subtractiveConfig, gcodeOptions);
+      downloadFile(blob, `slicer-3d-cam-bundle-${sheets.length}-sheets.zip`, 'application/zip');
+      showToast(`Downloaded ${sheets.length}-sheet CAM ZIP bundle (SVG + DXF + G-Code)!`);
+    } catch (err) {
+      console.error('ZIP export error:', err);
+      showToast('Failed to build CAM ZIP archive.');
+    } finally {
+      setIsZipExporting(false);
+    }
   };
 
   if (sheets.length === 0) {
@@ -1109,6 +1248,23 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
               <Download className="w-3 h-3 mr-1" />
               PDF
             </button>
+            <button 
+              onClick={() => setActiveModal('gcode')}
+              className="flex items-center px-2.5 py-1 text-emerald-300 hover:bg-emerald-600 hover:text-white rounded text-xs font-semibold transition-colors"
+              title="Configure & export Laser / CNC Router G-Code (.nc)"
+            >
+              <Terminal className="w-3 h-3 mr-1" />
+              G-Code
+            </button>
+            <button 
+              onClick={handleExportZip}
+              disabled={isZipExporting}
+              className="flex items-center px-2.5 py-1 bg-indigo-600/80 hover:bg-indigo-500 disabled:opacity-50 text-white rounded text-xs font-semibold transition-colors"
+              title="Download per-sheet SVG, DXF, and G-Code files in one ZIP bundle"
+            >
+              <Archive className="w-3 h-3 mr-1" />
+              {isZipExporting ? 'Zipping...' : 'ZIP All'}
+            </button>
           </div>
         </div>
 
@@ -1218,6 +1374,149 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
         materialThickness={material?.thickness || 3}
       />
 
+      {/* 8. Direct G-Code Export Settings Modal */}
+      {activeModal === 'gcode' && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fade-in">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-md w-full overflow-hidden">
+            <div className="p-5 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center space-x-2.5">
+                <Terminal className="w-5 h-5 text-emerald-400" />
+                <div>
+                  <h3 className="text-sm font-bold text-white">Direct G-Code CAM Export</h3>
+                  <p className="text-[11px] text-slate-400">GRBL / LightBurn / Marlin compatible (.nc)</p>
+                </div>
+              </div>
+              <button onClick={() => setActiveModal(null)} className="text-slate-400 hover:text-white">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-xs">
+              <div className="flex bg-slate-800 p-1 rounded-xl border border-slate-700">
+                <button
+                  type="button"
+                  onClick={() => setGcodeOptions(prev => ({ ...prev, machineMode: 'laser' }))}
+                  className={`flex-1 py-1.5 rounded-lg font-semibold transition-colors ${
+                    gcodeOptions.machineMode === 'laser' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Laser Cutter (M3/M5)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGcodeOptions(prev => ({ ...prev, machineMode: 'cnc' }))}
+                  className={`flex-1 py-1.5 rounded-lg font-semibold transition-colors ${
+                    gcodeOptions.machineMode === 'cnc' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  CNC Router (Z-Plunge)
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-slate-400 mb-1">Cut Feed ({unit}/min)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={gcodeOptions.feedRate}
+                    onChange={(e) => setGcodeOptions(prev => ({ ...prev, feedRate: Math.max(1, Number(e.target.value) || 1200) }))}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-400 mb-1">Rapid Travel ({unit}/min)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={gcodeOptions.travelSpeed}
+                    onChange={(e) => setGcodeOptions(prev => ({ ...prev, travelSpeed: Math.max(1, Number(e.target.value) || 3000) }))}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  />
+                </div>
+
+                {gcodeOptions.machineMode === 'laser' ? (
+                  <>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Cut Power (S0–1000)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="10000"
+                        value={gcodeOptions.laserPower}
+                        onChange={(e) => setGcodeOptions(prev => ({ ...prev, laserPower: Math.max(0, Number(e.target.value) || 1000) }))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Score Power (S)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max="10000"
+                        value={gcodeOptions.scorePower}
+                        onChange={(e) => setGcodeOptions(prev => ({ ...prev, scorePower: Math.max(0, Number(e.target.value) || 250) }))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Cut Depth ({unit})</label>
+                      <input
+                        type="number"
+                        step="0.1"
+                        min="0.1"
+                        value={gcodeOptions.cutDepth}
+                        onChange={(e) => setGcodeOptions(prev => ({ ...prev, cutDepth: Math.max(0.1, Number(e.target.value) || 3.2) }))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-slate-400 mb-1">Safe Z Height ({unit})</label>
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="1"
+                        value={gcodeOptions.safeZ}
+                        onChange={(e) => setGcodeOptions(prev => ({ ...prev, safeZ: Math.max(1, Number(e.target.value) || 5) }))}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="bg-slate-950/70 border border-slate-800 rounded-lg p-3 text-[11px] text-slate-400">
+                Origin: <strong className="text-emerald-300">{machineOrigin}</strong> &bull; Kerf Comp:{' '}
+                <strong className="text-slate-200">{toolComp.enabled ? `${toolComp.kerfWidth}${unit}` : 'Off'}</strong> &bull; Holding Tabs:{' '}
+                <strong className="text-amber-300">{holdingTabs.length}</strong>
+              </div>
+            </div>
+            <div className="p-4 bg-slate-950/60 border-t border-slate-800 flex justify-end space-x-2">
+              <button
+                type="button"
+                onClick={() => setActiveModal(null)}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:text-white bg-slate-800"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleExportGCode();
+                  setActiveModal(null);
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-500 flex items-center space-x-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download .nc G-Code</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* MAIN CANVAS SCROLL AREA */}
       <div 
         className={`overflow-auto flex-grow bg-slate-950 p-6 flex justify-center items-start relative select-none ${
@@ -1231,6 +1530,53 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
           ref={canvasRef} 
           className="shadow-2xl rounded border border-slate-800 transition-shadow" 
         />
+
+        {/* Selected Part Interactive Nudge Bar */}
+        {selectedPart && !isTabToolActive && onUpdateSheets && (
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="fixed bottom-14 left-1/2 -translate-x-1/2 z-30 bg-slate-900/95 backdrop-blur border border-sky-500/50 rounded-xl px-3 py-2 shadow-2xl flex items-center space-x-2 text-xs"
+          >
+            <span className="font-bold text-sky-300 px-1.5">
+              Part #{Number.isInteger(selectedPart.sliceId) ? selectedPart.sliceId + 1 : parseFloat(selectedPart.sliceId.toFixed(2))}
+            </span>
+            <div className="flex items-center bg-slate-800 rounded-lg p-0.5 border border-slate-700">
+              {[1, 2, 5, 10].map(step => (
+                <button
+                  key={step}
+                  type="button"
+                  onClick={() => setNudgeStep(step)}
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                    nudgeStep === step ? 'bg-sky-600 text-white font-bold' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {step}{unit}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center space-x-1">
+              <button type="button" onClick={() => nudgeSelectedPart(-nudgeStep, 0)} className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-200" title="Nudge Left (←)">
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => nudgeSelectedPart(0, -nudgeStep)} className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-200" title="Nudge Up (↑)">
+                <ArrowUp className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => nudgeSelectedPart(0, nudgeStep)} className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-200" title="Nudge Down (↓)">
+                <ArrowDown className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => nudgeSelectedPart(nudgeStep, 0)} className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-200" title="Nudge Right (→)">
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => nudgeSelectedPart(0, 0, Math.PI / 2)} className="flex items-center space-x-1 px-2 py-1 bg-slate-800 hover:bg-indigo-600 rounded text-slate-200 font-medium" title="Rotate 90° (R)">
+                <RotateCw className="w-3.5 h-3.5" />
+                <span>90°</span>
+              </button>
+            </div>
+            <button type="button" onClick={() => setSelectedPart(null)} className="p-1 text-slate-400 hover:text-white" title="Deselect (Esc)">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* FLOATING STATUS BAR & DATUM COORDINATE TRACKER */}
