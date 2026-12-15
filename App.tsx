@@ -1,5 +1,6 @@
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { Analytics } from '@vercel/analytics/react';
 import { Viewer3D } from './components/Viewer3D';
 import { Sidebar } from './components/Sidebar';
 import { SheetViewer } from './components/SheetViewer';
@@ -789,6 +790,7 @@ const App: React.FC = () => {
             )}
         </div>
       </div>
+      <Analytics />
     </div>
   );
 };
