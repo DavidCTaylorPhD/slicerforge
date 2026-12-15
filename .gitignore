@@ -22,3 +22,9 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Environment & Firebase secret/config files
+.env
+.env.*
+!.env.example
+firebase-applet-config.json
