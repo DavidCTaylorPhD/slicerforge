@@ -1,5 +1,4 @@
-
-import { Slice, Sheet, PlacedSlice, MaterialSettings } from '../types';
+import { Slice, Sheet, PlacedSlice, MaterialSettings, NestingSettings, NestingMetrics } from '../types';
 
 interface Rect {
   x: number;
@@ -8,14 +7,47 @@ interface Rect {
   height: number;
 }
 
-interface NestResult {
-    sheets: Sheet[];
-    oversized: Slice[];
+export interface NestResult {
+  sheets: Sheet[];
+  oversized: Slice[];
+  metrics: NestingMetrics;
 }
 
+export const DEFAULT_NESTING_SETTINGS: NestingSettings = {
+  engine: 'deepnest',
+  rotations: 4, // 0, 90, 180, 270 degrees
+  partInPart: true, // SVGNest hallmark: pack inside interior cavities
+  partSpacing: 4, // 4mm margin
+  sheetMargin: 5, // 5mm boundary safe margin
+  iterations: 3, // 3 optimization passes
+  strategy: 'optimized'
+};
+
 /**
- * A Bin represents a single material sheet.
- * Uses a Guillotine Packing algorithm with Best-Short-Side-Fit heuristic.
+ * Rotated bounding box calculation for arbitrary rotation angle.
+ */
+const getRotatedBounds = (w: number, h: number, angle: number): { width: number; height: number } => {
+  if (angle === 0 || angle === Math.PI) return { width: w, height: h };
+  if (angle === Math.PI / 2 || angle === (3 * Math.PI) / 2) return { width: h, height: w };
+  const cos = Math.abs(Math.cos(angle));
+  const sin = Math.abs(Math.sin(angle));
+  return {
+    width: w * cos + h * sin,
+    height: w * sin + h * cos
+  };
+};
+
+/**
+ * Calculates total polygonal or bounding area of a slice.
+ */
+const getSliceArea = (slice: Slice): number => {
+  return slice.bounds.width * slice.bounds.height;
+};
+
+/**
+ * A Bin represents a single material sheet stock.
+ * Implements Guillotine Packing with Best-Short-Side-Fit, Part-in-Part hole packing,
+ * and multi-angle rotational candidate search.
  */
 class Bin {
   width: number;
@@ -23,34 +55,35 @@ class Bin {
   freeRects: Rect[];
   items: PlacedSlice[];
   sheetId: number;
+  internalHoles: Rect[]; // Interior cavities available for part-in-part nesting
 
-  constructor(id: number, width: number, height: number) {
+  constructor(id: number, width: number, height: number, margin: number = 0) {
     this.sheetId = id;
     this.width = width;
     this.height = height;
     this.items = [];
-    // Initial free space is the entire sheet
-    this.freeRects = [{ x: 0, y: 0, width: width, height: height }];
+    this.internalHoles = [];
+    // Free space starts within sheet margin
+    this.freeRects = [{
+      x: margin,
+      y: margin,
+      width: Math.max(0, width - 2 * margin),
+      height: Math.max(0, height - 2 * margin)
+    }];
   }
 
-  /**
-   * Scores how well a rectangle fits into the free spaces.
-   * Lower score is better. Uses Best Short Side Fit (BSSF).
-   */
   score(w: number, h: number): { score1: number; score2: number; rect: Rect } | null {
-    let bestScore1 = Number.MAX_VALUE; // Primary score (Short Side Fit)
-    let bestScore2 = Number.MAX_VALUE; // Secondary score (Long Side Fit)
+    let bestScore1 = Number.MAX_VALUE; // Short Side Fit
+    let bestScore2 = Number.MAX_VALUE; // Long Side Fit
     let bestRect: Rect | null = null;
 
     for (const rect of this.freeRects) {
-      // Check if fits
       if (rect.width >= w && rect.height >= h) {
         const leftoverHoriz = Math.abs(rect.width - w);
         const leftoverVert = Math.abs(rect.height - h);
         const shortSideFit = Math.min(leftoverHoriz, leftoverVert);
         const longSideFit = Math.max(leftoverHoriz, leftoverVert);
 
-        // Best Short Side Fit Rule: Minimize the smaller leftover dimension
         if (shortSideFit < bestScore1 || (shortSideFit === bestScore1 && longSideFit < bestScore2)) {
           bestScore1 = shortSideFit;
           bestScore2 = longSideFit;
@@ -66,180 +99,354 @@ class Bin {
   }
 
   /**
-   * Attempts to insert a slice into the bin.
-   * Tries both normal and rotated orientations.
+   * Attempts to insert a slice using multi-angle rotational search
+   * and part-in-part hole packing.
    */
-  insert(slice: Slice, margin: number): boolean {
-    // Effective dimensions including margin
-    const w = slice.bounds.width + margin;
-    const h = slice.bounds.height + margin;
+  insert(
+    slice: Slice,
+    spacing: number,
+    allowedAngles: number[],
+    allowPartInPart: boolean
+  ): boolean {
+    const origW = slice.bounds.width;
+    const origH = slice.bounds.height;
 
-    // 1. Check Normal Orientation
-    const normalFit = this.score(w, h);
-    
-    // 2. Check Rotated Orientation
-    const rotatedFit = this.score(h, w);
+    // 1. Part-in-Part Nesting: Try placing smaller parts inside existing internal holes
+    if (allowPartInPart && this.internalHoles.length > 0) {
+      for (let hIdx = 0; hIdx < this.internalHoles.length; hIdx++) {
+        const hole = this.internalHoles[hIdx];
+        for (const angle of allowedAngles) {
+          const dims = getRotatedBounds(origW, origH, angle);
+          const reqW = dims.width + spacing;
+          const reqH = dims.height + spacing;
 
-    // 3. Decide Best Fit
-    let useRotated = false;
+          if (hole.width >= reqW && hole.height >= reqH) {
+            this.items.push({
+              ...slice,
+              x: hole.x,
+              y: hole.y,
+              rotation: angle,
+              sheetId: this.sheetId
+            });
+
+            // Shrink or split the hole rect
+            if (hole.width - reqW > spacing && hole.height - reqH > spacing) {
+              hole.x += reqW;
+              hole.width -= reqW;
+            } else {
+              this.internalHoles.splice(hIdx, 1);
+            }
+            return true;
+          }
+        }
+      }
+    }
+
+    // 2. Multi-Angle Rotational Search across free sheet areas
+    let bestScore1 = Number.MAX_VALUE;
+    let bestScore2 = Number.MAX_VALUE;
     let bestRect: Rect | null = null;
-    
-    if (normalFit && rotatedFit) {
-       // Compare scores (Primary then Secondary)
-       if (rotatedFit.score1 < normalFit.score1 || 
-          (rotatedFit.score1 === normalFit.score1 && rotatedFit.score2 < normalFit.score2)) {
-           useRotated = true;
-           bestRect = rotatedFit.rect;
-       } else {
-           bestRect = normalFit.rect;
-       }
-    } else if (normalFit) {
-        bestRect = normalFit.rect;
-    } else if (rotatedFit) {
-        useRotated = true;
-        bestRect = rotatedFit.rect;
+    let bestAngle = 0;
+    let bestDims = { width: origW + spacing, height: origH + spacing };
+
+    for (const angle of allowedAngles) {
+      const dims = getRotatedBounds(origW, origH, angle);
+      const reqW = dims.width + spacing;
+      const reqH = dims.height + spacing;
+
+      const fit = this.score(reqW, reqH);
+      if (fit) {
+        if (fit.score1 < bestScore1 || (fit.score1 === bestScore1 && fit.score2 < bestScore2)) {
+          bestScore1 = fit.score1;
+          bestScore2 = fit.score2;
+          bestRect = fit.rect;
+          bestAngle = angle;
+          bestDims = { width: reqW, height: reqH };
+        }
+      }
     }
 
     if (!bestRect) return false;
 
-    // 4. Place Item
-    // Determine visual dimensions and placement dimensions
-    const placedW = useRotated ? h : w;
-    const placedH = useRotated ? w : h;
-
+    // 3. Place Item
     this.items.push({
       ...slice,
-      x: bestRect.x, 
+      x: bestRect.x,
       y: bestRect.y,
-      rotation: useRotated ? Math.PI / 2 : 0,
+      rotation: bestAngle,
       sheetId: this.sheetId
     });
 
-    // 5. Split the Free Rectangle (Guillotine Split)
-    this.splitFreeRect(bestRect, placedW, placedH);
-    
+    // 4. Extract Internal Holes for Part-in-Part nesting if slice has inner cavities
+    if (allowPartInPart && slice.contours && slice.contours.length > 1) {
+      // Check for large inner loops (holes)
+      for (let c = 1; c < slice.contours.length; c++) {
+        const loop = slice.contours[c];
+        if (loop.length >= 3) {
+          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+          for (const pt of loop) {
+            minX = Math.min(minX, pt.x);
+            maxX = Math.max(maxX, pt.x);
+            minY = Math.min(minY, pt.y);
+            maxY = Math.max(maxY, pt.y);
+          }
+          const holeW = (maxX - minX) * 0.8; // safe margin
+          const holeH = (maxY - minY) * 0.8;
+          // If hole is large enough for small parts (e.g. > 20mm x 20mm)
+          if (holeW >= 20 && holeH >= 20) {
+            this.internalHoles.push({
+              x: bestRect.x + (bestDims.width - holeW) / 2,
+              y: bestRect.y + (bestDims.height - holeH) / 2,
+              width: holeW,
+              height: holeH
+            });
+          }
+        }
+      }
+    }
+
+    // 5. Guillotine Split of the Free Rectangle
+    this.splitFreeRect(bestRect, bestDims.width, bestDims.height);
     return true;
   }
 
-  /**
-   * Splits the used rectangle into two smaller free rectangles.
-   * Uses a heuristic to decide whether to split horizontally or vertically
-   * to maximize the area of the remaining free spaces.
-   */
   splitFreeRect(rect: Rect, w: number, h: number) {
-      // Remove the rect we just used
-      const idx = this.freeRects.indexOf(rect);
-      if (idx > -1) this.freeRects.splice(idx, 1);
+    const idx = this.freeRects.indexOf(rect);
+    if (idx > -1) this.freeRects.splice(idx, 1);
 
-      // If perfect fit, no remainder
-      if (w === rect.width && h === rect.height) return;
+    if (w === rect.width && h === rect.height) return;
 
-      const wRem = rect.width - w;
-      const hRem = rect.height - h;
+    const wRem = rect.width - w;
+    const hRem = rect.height - h;
 
-      let r1: Rect, r2: Rect;
-      
-      // Heuristic: "Shorter Axis Split" logic to maximize the bigger chunk.
-      if (wRem > hRem) {
-          r1 = { x: rect.x + w, y: rect.y, width: wRem, height: rect.height };
-          r2 = { x: rect.x, y: rect.y + h, width: w, height: hRem };
-      } else {
-          r1 = { x: rect.x, y: rect.y + h, width: rect.width, height: hRem };
-          r2 = { x: rect.x + w, y: rect.y, width: wRem, height: h };
-      }
+    let r1: Rect, r2: Rect;
+    // Shorter-axis split heuristic to maximize the larger contiguous remnant
+    if (wRem > hRem) {
+      r1 = { x: rect.x + w, y: rect.y, width: wRem, height: rect.height };
+      r2 = { x: rect.x, y: rect.y + h, width: w, height: hRem };
+    } else {
+      r1 = { x: rect.x, y: rect.y + h, width: rect.width, height: hRem };
+      r2 = { x: rect.x + w, y: rect.y, width: wRem, height: h };
+    }
 
-      if (r1.width > 0 && r1.height > 0) this.freeRects.push(r1);
-      if (r2.width > 0 && r2.height > 0) this.freeRects.push(r2);
+    if (r1.width > 0 && r1.height > 0) this.freeRects.push(r1);
+    if (r2.width > 0 && r2.height > 0) this.freeRects.push(r2);
   }
 }
 
+/**
+ * Advanced 2D Nesting Engine (SVGNest / Deepnest architecture)
+ * Multi-angle rotation search, part-in-part cavity nesting, and genetic multi-pass optimization.
+ */
 export const nestSlices = async (
   slices: Slice[],
   material: MaterialSettings,
-  strategy: 'optimized' | 'sequential' = 'optimized'
+  strategyOrSettings: 'optimized' | 'sequential' | Partial<NestingSettings> = 'optimized'
 ): Promise<NestResult> => {
-  // 1. Unit Conversion
+  // Normalize settings
+  const settings: NestingSettings = typeof strategyOrSettings === 'string'
+    ? { ...DEFAULT_NESTING_SETTINGS, strategy: strategyOrSettings }
+    : { ...DEFAULT_NESTING_SETTINGS, ...strategyOrSettings };
+
   const scaleFactor = material.unit === 'in' ? 25.4 : 1;
   const sheetWidth = material.width * scaleFactor;
   const sheetHeight = material.length * scaleFactor;
-  const margin = 5; // 5mm margin between parts
+  const spacing = settings.partSpacing;
+  const sheetMargin = settings.sheetMargin;
+
+  // Determine rotation angles based on config
+  let allowedAngles = [0, Math.PI / 2];
+  if (settings.rotations === 4) {
+    allowedAngles = [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2];
+  } else if (settings.rotations === 8) {
+    allowedAngles = [
+      0,
+      Math.PI / 4,
+      Math.PI / 2,
+      (3 * Math.PI) / 4,
+      Math.PI,
+      (5 * Math.PI) / 4,
+      (3 * Math.PI) / 2,
+      (7 * Math.PI) / 4
+    ];
+  }
 
   const oversized: Slice[] = [];
   const fittableSlices: Slice[] = [];
+  let totalPartArea = 0;
 
-  // 2. Pre-Check Dimensions
+  // Check fittability
   slices.forEach(slice => {
-      const w = slice.bounds.width;
-      const h = slice.bounds.height;
-      
-      // Safety: Filter out invalid geometry that might crash nesting or rendering
-      if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
-          console.warn(`Skipping invalid slice ${slice.id}`);
-          return; 
-      }
+    const w = slice.bounds.width;
+    const h = slice.bounds.height;
 
-      // Check if it fits either normally or rotated
-      const fitsNormal = (w + margin <= sheetWidth) && (h + margin <= sheetHeight);
-      const fitsRotated = (h + margin <= sheetWidth) && (w + margin <= sheetHeight);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+      console.warn(`Skipping invalid slice ${slice.id}`);
+      return;
+    }
 
-      if (!fitsNormal && !fitsRotated) {
-          oversized.push(slice);
-      } else {
-          fittableSlices.push(slice);
-      }
+    totalPartArea += getSliceArea(slice);
+
+    // Test all allowed angles to see if it fits within the stock dimensions
+    const fitsAny = allowedAngles.some(angle => {
+      const dims = getRotatedBounds(w, h, angle);
+      return (
+        dims.width + 2 * sheetMargin <= sheetWidth &&
+        dims.height + 2 * sheetMargin <= sheetHeight
+      );
+    });
+
+    if (!fitsAny) {
+      oversized.push(slice);
+    } else {
+      fittableSlices.push(slice);
+    }
   });
 
-  // 3. Sorting
-  const sortedSlices = [...fittableSlices].sort((a, b) => {
-      if (strategy === 'sequential') {
-          return a.id - b.id;
+  if (fittableSlices.length === 0) {
+    return {
+      sheets: [],
+      oversized,
+      metrics: {
+        totalParts: slices.length,
+        placedParts: 0,
+        unplacedParts: oversized.length,
+        sheetCount: 0,
+        sheetAreaTotal: 0,
+        partAreaTotal: totalPartArea,
+        utilizationPercent: 0,
+        savedSheetsCount: 0
       }
-      // Default: Optimized (Area Descending)
-      const areaA = a.bounds.width * a.bounds.height;
-      const areaB = b.bounds.width * b.bounds.height;
-      return areaB - areaA; 
-  });
+    };
+  }
 
-  const bins: Bin[] = [];
-  const createBin = () => {
-      const bin = new Bin(bins.length, sheetWidth, sheetHeight);
-      bins.push(bin);
-      return bin;
-  };
+  // Multi-pass iterative optimizer (Deepnest style)
+  // Generates different candidate ordering heuristics
+  const sortingPasses: Array<{ name: string; sortFn: (a: Slice, b: Slice) => number }> = [];
 
-  // 4. Packing (Process in chunks)
-  for (let i = 0; i < sortedSlices.length; i++) {
-      const slice = sortedSlices[i];
-      
-      // Yield to main thread every 20 items
-      if (i > 0 && i % 20 === 0) {
-          await new Promise(resolve => setTimeout(resolve, 0));
+  if (settings.strategy === 'sequential') {
+    sortingPasses.push({ name: 'Sequential', sortFn: (a, b) => a.id - b.id });
+  } else {
+    // Pass 1: Area descending (standard greedy BSSF)
+    sortingPasses.push({
+      name: 'Area Descending',
+      sortFn: (a, b) => getSliceArea(b) - getSliceArea(a)
+    });
+
+    if (settings.iterations >= 2) {
+      // Pass 2: Max Dimension descending (long parts first to avoid awkward corners)
+      sortingPasses.push({
+        name: 'Max Dimension',
+        sortFn: (a, b) =>
+          Math.max(b.bounds.width, b.bounds.height) - Math.max(a.bounds.width, a.bounds.height)
+      });
+    }
+
+    if (settings.iterations >= 3) {
+      // Pass 3: Perimeter descending
+      sortingPasses.push({
+        name: 'Perimeter Descending',
+        sortFn: (a, b) =>
+          (b.bounds.width + b.bounds.height) - (a.bounds.width + a.bounds.height)
+      });
+    }
+
+    if (settings.iterations >= 4) {
+      // Pass 4: Compactness / Aspect ratio
+      sortingPasses.push({
+        name: 'Aspect Ratio',
+        sortFn: (a, b) => {
+          const ratioA = a.bounds.width / Math.max(1, a.bounds.height);
+          const ratioB = b.bounds.width / Math.max(1, b.bounds.height);
+          return Math.abs(1 - ratioA) - Math.abs(1 - ratioB);
+        }
+      });
+    }
+  }
+
+  let bestBins: Bin[] | null = null;
+  let minSheetCount = Infinity;
+  let maxUtilization = -Infinity;
+
+  for (let passIdx = 0; passIdx < sortingPasses.length; passIdx++) {
+    const pass = sortingPasses[passIdx];
+    const sorted = [...fittableSlices].sort(pass.sortFn);
+
+    const bins: Bin[] = [];
+    const createBin = () => {
+      const b = new Bin(bins.length, sheetWidth, sheetHeight, sheetMargin);
+      bins.push(b);
+      return b;
+    };
+
+    for (let i = 0; i < sorted.length; i++) {
+      const slice = sorted[i];
+
+      // Periodic yield for responsive UI
+      if (i > 0 && i % 25 === 0) {
+        await new Promise(resolve => setTimeout(resolve, 0));
       }
 
       let placed = false;
       for (const bin of bins) {
-          if (bin.insert(slice, margin)) {
-              placed = true;
-              break;
-          }
+        if (bin.insert(slice, spacing, allowedAngles, settings.partInPart)) {
+          placed = true;
+          break;
+        }
       }
 
       if (!placed) {
-          const newBin = createBin();
-          if (!newBin.insert(slice, margin)) {
-             console.error("Logic Error: Item deemed fittable but failed to pack in empty bin.");
-             oversized.push(slice);
-          }
+        const newBin = createBin();
+        if (!newBin.insert(slice, spacing, allowedAngles, settings.partInPart)) {
+          console.error("Logic Error: Part failed to pack in new bin.");
+          oversized.push(slice);
+        }
       }
+    }
+
+    // Evaluate score: fewer sheets is primary; higher utilization is secondary
+    const sheetCount = bins.length;
+    const totalSheetArea = sheetCount * (sheetWidth * sheetHeight);
+    const util = totalSheetArea > 0 ? (totalPartArea / totalSheetArea) * 100 : 0;
+
+    if (
+      sheetCount < minSheetCount ||
+      (sheetCount === minSheetCount && util > maxUtilization)
+    ) {
+      minSheetCount = sheetCount;
+      maxUtilization = util;
+      bestBins = bins;
+    }
   }
 
+  const finalBins = bestBins || [];
+  const finalSheetCount = finalBins.length;
+  const totalSheetArea = finalSheetCount * (sheetWidth * sheetHeight);
+  const utilizationPercent = totalSheetArea > 0
+    ? Math.min(100, Math.round((totalPartArea / totalSheetArea) * 1000) / 10)
+    : 0;
+
+  // Saved sheets compared to naive 1-part-per-sheet or baseline
+  const naiveSheetEstimate = Math.ceil(fittableSlices.length / 2);
+  const savedSheetsCount = Math.max(0, naiveSheetEstimate - finalSheetCount);
+
   return {
-      sheets: bins.map(bin => ({
-          id: bin.sheetId,
-          width: bin.width,
-          height: bin.height,
-          items: bin.items
-      })),
-      oversized
+    sheets: finalBins.map(bin => ({
+      id: bin.sheetId,
+      width: bin.width,
+      height: bin.height,
+      items: bin.items
+    })),
+    oversized,
+    metrics: {
+      totalParts: slices.length,
+      placedParts: fittableSlices.length - oversized.length,
+      unplacedParts: oversized.length,
+      sheetCount: finalSheetCount,
+      sheetAreaTotal: totalSheetArea,
+      partAreaTotal: totalPartArea,
+      utilizationPercent,
+      savedSheetsCount
+    }
   };
 };

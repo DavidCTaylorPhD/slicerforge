@@ -10,15 +10,11 @@ import { sliceGeometry } from './utils/slicer';
 import { nestSlices } from './utils/nester';
 import { splitSlice } from './utils/modifier';
 import { useUndoRedo } from './hooks/useUndoRedo';
-import { Axis, MaterialSettings, SliceSettings, Slice, Sheet, ModelStats } from './types';
+import { Axis, MaterialSettings, SliceSettings, Slice, Sheet, ModelStats, NestingMetrics, NestingSettings } from './types';
 import * as THREE from 'three';
 import { mergeVertices } from 'three-stdlib';
-import { LayoutDashboard, Box, Layers, AlertTriangle, Play, Pause, SkipBack, SkipForward, BookOpen, X } from 'lucide-react';
-
-// Ensure API KEY is available for GenAI
-if (!process.env.GEMINI_API_KEY) {
-  console.warn("process.env.GEMINI_API_KEY is not set. AI features will be disabled.");
-}
+import { LayoutDashboard, Box, Layers, AlertTriangle, Play, Pause, SkipBack, SkipForward, BookOpen, X, Sparkles, LogOut } from 'lucide-react';
+import { DEMO_MODELS } from './utils/demoModels';
 
 interface AppState {
     geometry: THREE.BufferGeometry | null;
@@ -39,6 +35,7 @@ const App: React.FC = () => {
   const [originalGeometry, setOriginalGeometry] = useState<THREE.BufferGeometry | null>(null);
   const [lowPolyGeometry, setLowPolyGeometry] = useState<THREE.BufferGeometry | null>(null);
   const [isLowPoly, setIsLowPoly] = useState(false);
+  const [activeDemoModel, setActiveDemoModel] = useState<string | null>(null);
   
   const { 
       state, 
@@ -51,6 +48,7 @@ const App: React.FC = () => {
   } = useUndoRedo<AppState>(initialAppState);
 
   const [sheets, setSheets] = useState<Sheet[]>([]);
+  const [nestingMetrics, setNestingMetrics] = useState<NestingMetrics | undefined>(undefined);
   const [oversizedSlices, setOversizedSlices] = useState<Slice[]>([]);
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState({ current: 0, total: 0, phase: '' });
@@ -117,13 +115,36 @@ const App: React.FC = () => {
               );
               setSheets(result.sheets);
               setOversizedSlices(result.oversized);
+              if (result.metrics) {
+                  setNestingMetrics(result.metrics);
+              }
           } else {
               setSheets([]);
               setOversizedSlices([]);
+              setNestingMetrics(undefined);
           }
       };
       runNesting();
   }, [state.slices, state.material, state.sliceSettings.nestingOrder]);
+
+  const handleReNest = useCallback(async (customSettings?: Partial<NestingSettings>) => {
+      if (state.slices.length === 0) return;
+      const merged: NestingSettings = {
+          engine: customSettings?.engine || 'deepnest',
+          rotations: customSettings?.rotations ?? 4,
+          partInPart: customSettings?.partInPart ?? true,
+          partSpacing: customSettings?.partSpacing ?? 4,
+          sheetMargin: customSettings?.sheetMargin ?? 5,
+          iterations: customSettings?.iterations ?? 2,
+          strategy: customSettings?.strategy || 'optimized'
+      };
+      const result = await nestSlices(state.slices, state.material, merged);
+      setSheets(result.sheets);
+      setOversizedSlices(result.oversized);
+      if (result.metrics) {
+          setNestingMetrics(result.metrics);
+      }
+  }, [state.slices, state.material]);
 
   useEffect(() => {
     if (isPlaying) {
@@ -155,6 +176,7 @@ const App: React.FC = () => {
       setLowPolyGeometry(null);
       setIsLowPoly(false);
       setError(null); 
+      setActiveDemoModel(null);
     }
   };
 
@@ -384,6 +406,70 @@ const App: React.FC = () => {
       }));
   };
 
+  const handleLoadDemoModel = useCallback(async (modelId: string) => {
+    const demo = DEMO_MODELS.find(m => m.id === modelId) || DEMO_MODELS[0];
+    const geo = demo.createGeometry();
+
+    setFile(null);
+    setOriginalGeometry(geo.clone());
+    setLowPolyGeometry(null);
+    setIsLowPoly(false);
+    setError(null);
+    setActiveDemoModel(demo.name);
+
+    const sliceCount = demo.recommendedSlices;
+    const newSliceSettings: SliceSettings = {
+      axis: Axis.Y,
+      count: sliceCount,
+      mode: 'count',
+      layerHeight: 10,
+      nestingOrder: 'optimized'
+    };
+
+    setAppState(prev => ({
+      ...prev,
+      geometry: geo,
+      sliceSettings: newSliceSettings,
+      slices: []
+    }));
+
+    setIsProcessing(true);
+    setProgress({ current: 0, total: sliceCount, phase: `Slicing demo model (${demo.name})...` });
+    setActiveTab('3d');
+
+    try {
+      const generatedSlices = await sliceGeometry(
+        geo,
+        Axis.Y,
+        sliceCount,
+        (current, total) => {
+          setProgress({ current, total, phase: `Slicing demo layer ${current}/${total}` });
+        }
+      );
+      setAppState(prev => ({ ...prev, slices: generatedSlices }));
+    } catch (err: any) {
+      console.error("Demo slicing error:", err);
+      setError(err?.message || 'Failed to slice demo model');
+    } finally {
+      setIsProcessing(false);
+    }
+  }, [setAppState]);
+
+  const handleLeaveDemo = useCallback(() => {
+    setActiveDemoModel(null);
+    setFile(null);
+    setOriginalGeometry(null);
+    setLowPolyGeometry(null);
+    setIsLowPoly(false);
+    setError(null);
+    setAppState(prev => ({
+      ...prev,
+      geometry: null,
+      slices: []
+    }));
+    setActiveTab('3d');
+  }, [setAppState]);
+
   return (
     <div className="flex h-screen bg-slate-950 text-slate-200 font-sans overflow-hidden">
       <Sidebar
@@ -405,8 +491,11 @@ const App: React.FC = () => {
         onShowWelcome={() => setShowWelcome(true)}
         isLowPoly={isLowPoly}
         onLowPolyToggle={handleLowPolyToggle}
+        onLoadDemoModel={handleLoadDemoModel}
+        onLeaveDemo={handleLeaveDemo}
+        activeDemoName={activeDemoModel}
       >
-         <AIAssistant modelStats={modelStats} onSuggestParams={handleAISuggestion} />
+         <AIAssistant modelStats={modelStats} material={state.material} onSuggestParams={handleAISuggestion} />
       </Sidebar>
 
       <OversizedModal 
@@ -418,6 +507,12 @@ const App: React.FC = () => {
       <WelcomeModal 
         isOpen={showWelcome}
         onClose={handleCloseWelcome}
+        onLoadDemoModel={handleLoadDemoModel}
+        onLeaveDemo={handleLeaveDemo}
+        onTriggerFileUpload={() => {
+          const input = document.getElementById('stl-file-input') as HTMLInputElement | null;
+          input?.click();
+        }}
       />
 
       {showUserGuide && (
@@ -426,7 +521,7 @@ const App: React.FC = () => {
             <div className="p-6 border-b border-slate-800 flex justify-between items-center">
               <div className="flex items-center space-x-3">
                 <BookOpen className="w-6 h-6 text-indigo-400" />
-                <h2 className="text-xl font-bold text-white">How to Use SliceForge</h2>
+                <h2 className="text-xl font-bold text-white">How to Use Slicer 3D</h2>
               </div>
               <button onClick={() => setShowUserGuide(false)} className="text-slate-400 hover:text-white transition-colors">
                 <X className="w-6 h-6" />
@@ -535,6 +630,24 @@ const App: React.FC = () => {
                 Assembly View
             </button>
             <div className="w-px h-6 bg-slate-700 mx-1 self-center" />
+            {activeDemoModel && (
+              <button
+                onClick={handleLeaveDemo}
+                className="flex items-center px-3.5 py-2 rounded-md text-sm font-semibold transition-all text-rose-300 hover:text-white hover:bg-rose-900/60 bg-rose-950/50 border border-rose-700/60 shadow-sm"
+                title={`Leave demo model (${activeDemoModel}) and clear workspace`}
+              >
+                <LogOut className="w-4 h-4 mr-1.5 text-rose-400" />
+                Leave Demo & Tour
+              </button>
+            )}
+            <button
+                onClick={() => setShowWelcome(true)}
+                className="flex items-center px-3.5 py-2 rounded-md text-sm font-medium transition-all text-indigo-300 hover:text-white hover:bg-indigo-600/30 bg-indigo-950/40 border border-indigo-700/50"
+                title="Open Interactive Demo & Feature Tour"
+            >
+                <Sparkles className="w-4 h-4 mr-1.5 text-indigo-400" />
+                Tour & Demo
+            </button>
             <button
                 onClick={() => setShowUserGuide(true)}
                 className="flex items-center px-4 py-2 rounded-md text-sm font-medium transition-all text-slate-400 hover:text-white hover:bg-slate-800"
@@ -660,10 +773,18 @@ const App: React.FC = () => {
             )}
 
             {activeTab === 'sheets' && (
-                <div className="w-full h-full bg-slate-900 p-20 flex justify-center">
-                     <div className="w-full max-w-5xl h-full">
-                        <SheetViewer sheets={sheets} slices={state.slices} axis={state.sliceSettings.axis} scale={1.5} />
-                     </div>
+                <div className="w-full h-full bg-slate-950 flex flex-col overflow-hidden">
+                    <SheetViewer 
+                        sheets={sheets} 
+                        slices={state.slices} 
+                        axis={state.sliceSettings.axis} 
+                        unit={state.material.unit}
+                        scale={1.5} 
+                        material={state.material}
+                        onUpdateSlices={(newSlices) => setAppState(prev => ({ ...prev, slices: newSlices }))}
+                        onReNest={handleReNest}
+                        nestingMetrics={nestingMetrics}
+                    />
                 </div>
             )}
         </div>

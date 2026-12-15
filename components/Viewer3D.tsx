@@ -317,8 +317,8 @@ const SceneContent = ({ file, geometry, onModelLoaded, onError, slices, sliceAxi
 
 export const Viewer3D: React.FC<Viewer3DProps> = (props) => {
   return (
-    <div className="w-full h-full bg-slate-900 relative">
-      <Canvas shadows camera={{ position: [0, 0, 150], fov: 50 }} gl={{ localClippingEnabled: true }}>
+    <div className="w-full h-full bg-slate-900 relative" data-slicer-3d-canvas="true">
+      <Canvas shadows camera={{ position: [0, 0, 150], fov: 50 }} gl={{ localClippingEnabled: true, preserveDrawingBuffer: true }}>
         <SceneContent {...props} />
         <OrbitControls makeDefault />
       </Canvas>

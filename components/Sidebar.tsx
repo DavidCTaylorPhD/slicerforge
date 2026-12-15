@@ -1,7 +1,16 @@
 
 import React, { useState, useEffect } from 'react';
-import { Layers, Settings, FileBox, Scissors, Maximize, Lock, Unlock, RotateCcw, Link as LinkIcon, GripHorizontal, ListOrdered, Monitor, Play } from 'lucide-react';
-import { Axis, MaterialSettings, SliceSettings, ModelStats } from '../types';
+import { Layers, Settings, FileBox, Scissors, Maximize, Lock, Unlock, RotateCcw, Link as LinkIcon, GripHorizontal, ListOrdered, Monitor, Play, Sparkles, LogOut, BookmarkPlus, Trash2 } from 'lucide-react';
+import { Axis, MaterialSettings, SliceSettings, ModelStats, MachineProfile } from '../types';
+
+const BUILTIN_MACHINE_PROFILES: MachineProfile[] = [
+  { id: 'desktop-laser', name: 'Desktop Laser (200×200mm, 3mm)', material: { width: 200, length: 200, thickness: 3, unit: 'mm' }, builtIn: true },
+  { id: 'glowforge-basic', name: 'Glowforge Bed (495×279mm, 3mm)', material: { width: 495, length: 279, thickness: 3, unit: 'mm' }, builtIn: true },
+  { id: 'cnc-6040', name: 'CNC Router 6040 (600×400mm, 6mm)', material: { width: 600, length: 400, thickness: 6, unit: 'mm' }, builtIn: true },
+  { id: 'us-letter-ply', name: '12×12 in Birch Ply (1/8 in)', material: { width: 12, length: 12, thickness: 0.125, unit: 'in' }, builtIn: true }
+];
+
+const PROFILES_STORAGE_KEY = 'slicer3d_machine_profiles_v1';
 
 interface SidebarProps {
   onFileChange: (e: React.ChangeEvent<HTMLInputElement>) => void;
@@ -23,6 +32,9 @@ interface SidebarProps {
   onShowWelcome?: () => void;
   isLowPoly: boolean;
   onLowPolyToggle: (enabled: boolean) => void;
+  onLoadDemoModel?: (modelId: string) => void;
+  onLeaveDemo?: () => void;
+  activeDemoName?: string | null;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -43,13 +55,74 @@ export const Sidebar: React.FC<SidebarProps> = ({
   canRedo,
   onShowWelcome,
   isLowPoly,
-  onLowPolyToggle
+  onLowPolyToggle,
+  onLoadDemoModel,
+  onLeaveDemo,
+  activeDemoName
 }) => {
   const [localDims, setLocalDims] = useState<{ x: string; y: string; z: string }>({ x: '', y: '', z: '' });
   const [lockAspectRatio, setLockAspectRatio] = useState(true);
   const [modelUnit, setModelUnit] = useState<'mm' | 'in'>('mm');
   const [localMaterial, setLocalMaterial] = useState<MaterialSettings>(material);
   const [localSliceSettings, setLocalSliceSettings] = useState<SliceSettings>(sliceSettings);
+  const [customProfiles, setCustomProfiles] = useState<MachineProfile[]>(() => {
+    try {
+      const raw = localStorage.getItem(PROFILES_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // Ignore corrupt storage
+    }
+    return [];
+  });
+  const [selectedProfileId, setSelectedProfileId] = useState<string>('');
+  const [isNamingProfile, setIsNamingProfile] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+
+  const allProfiles = [...BUILTIN_MACHINE_PROFILES, ...customProfiles];
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROFILES_STORAGE_KEY, JSON.stringify(customProfiles));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [customProfiles]);
+
+  const handleSelectProfile = (profileId: string) => {
+    setSelectedProfileId(profileId);
+    const found = allProfiles.find(p => p.id === profileId);
+    if (found) {
+      setLocalMaterial(found.material);
+      setMaterial(found.material);
+      if (sliceSettings.syncWithMaterial) {
+        setSliceSettings({ ...sliceSettings, layerHeight: found.material.thickness });
+      }
+    }
+  };
+
+  const handleSaveCustomProfile = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newProfileName.trim();
+    if (!trimmed) return;
+    const newProfile: MachineProfile = {
+      id: `custom-${Date.now()}`,
+      name: trimmed,
+      material: { ...localMaterial },
+      builtIn: false
+    };
+    setCustomProfiles(prev => [...prev, newProfile]);
+    setSelectedProfileId(newProfile.id);
+    setNewProfileName('');
+    setIsNamingProfile(false);
+  };
+
+  const handleDeleteCustomProfile = (profileId: string) => {
+    setCustomProfiles(prev => prev.filter(p => p.id !== profileId));
+    if (selectedProfileId === profileId) setSelectedProfileId('');
+  };
 
   useEffect(() => {
     if (modelStats) {
@@ -170,7 +243,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Layers className="text-white w-6 h-6" />
             </div>
             <div>
-                <h1 className="text-xl font-bold text-white tracking-tight">SliceForge</h1>
+                <h1 className="text-xl font-bold text-white tracking-tight">Slicer 3D</h1>
                 <p className="text-[10px] text-slate-500">Professional Slicing</p>
             </div>
           </div>
@@ -208,6 +281,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </label>
           <div className="relative">
             <input
+              id="stl-file-input"
               type="file"
               accept=".stl,.obj"
               onChange={(e) => {
@@ -223,6 +297,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         cursor-pointer"
             />
           </div>
+
+          {activeDemoName ? (
+            <div className="mt-3 pt-3 border-t border-slate-800">
+              <div className="flex items-center justify-between text-xs mb-2">
+                <span className="text-slate-400">Active Demo:</span>
+                <span className="font-semibold text-indigo-400 truncate max-w-[130px]">{activeDemoName}</span>
+              </div>
+              {onLeaveDemo && (
+                <button
+                  onClick={onLeaveDemo}
+                  className="w-full py-1.5 px-3 bg-rose-950/40 hover:bg-rose-900/60 text-rose-300 border border-rose-800/50 rounded-lg text-xs font-semibold flex items-center justify-center space-x-1.5 transition-all"
+                  title="Exit demo mode and reset workspace"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Leave Demo & Clear</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            onShowWelcome && (
+              <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400">
+                <span>Want to see examples?</span>
+                <button
+                  type="button"
+                  onClick={onShowWelcome}
+                  className="text-indigo-400 hover:text-indigo-300 font-medium flex items-center space-x-1 underline"
+                >
+                  <Sparkles className="w-3 h-3 mr-1" />
+                  <span>Tour & Demo</span>
+                </button>
+              </div>
+            )
+          )}
 
           {modelStats && (
             <div className="mt-4 flex items-center justify-between p-3 bg-slate-800/50 rounded-lg border border-slate-700/50">
@@ -362,6 +469,70 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 in
               </button>
             </div>
+          </div>
+
+          {/* Persistent Machine & Stock Profiles */}
+          <div className="mb-3 space-y-2">
+            <div className="flex items-center space-x-1.5">
+              <select
+                value={selectedProfileId}
+                onChange={(e) => handleSelectProfile(e.target.value)}
+                className="flex-1 bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500"
+                aria-label="Machine stock profile"
+              >
+                <option value="">Load Machine / Stock Preset...</option>
+                <optgroup label="Standard Machines">
+                  {BUILTIN_MACHINE_PROFILES.map(p => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </optgroup>
+                {customProfiles.length > 0 && (
+                  <optgroup label="Saved Profiles">
+                    {customProfiles.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </optgroup>
+                )}
+              </select>
+              <button
+                type="button"
+                onClick={() => setIsNamingProfile(v => !v)}
+                className="p-1.5 bg-slate-800 hover:bg-slate-700 text-indigo-400 border border-slate-700 rounded transition-colors"
+                title="Save current bed & thickness as preset"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" />
+              </button>
+              {selectedProfileId && customProfiles.some(p => p.id === selectedProfileId) && (
+                <button
+                  type="button"
+                  onClick={() => handleDeleteCustomProfile(selectedProfileId)}
+                  className="p-1.5 bg-slate-800 hover:bg-rose-950/60 text-rose-400 border border-slate-700 rounded transition-colors"
+                  title="Delete saved profile"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            {isNamingProfile && (
+              <form onSubmit={handleSaveCustomProfile} className="flex items-center space-x-1.5">
+                <input
+                  type="text"
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  placeholder="Preset name (e.g. 3mm Acrylic)"
+                  className="flex-1 bg-slate-950 border border-indigo-500/60 rounded px-2 py-1 text-xs text-white focus:outline-none"
+                  autoFocus
+                />
+                <button
+                  type="submit"
+                  disabled={!newProfileName.trim()}
+                  className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-xs font-medium rounded"
+                >
+                  Save
+                </button>
+              </form>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-4">
@@ -560,7 +731,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <div className="p-4 border-t border-slate-800 text-center">
-        <p className="text-xs text-slate-600">v1.1.2 &copy; 2025 SliceForge</p>
+        <p className="text-xs text-slate-600">v1.1.2 &copy; 2025 Slicer 3D</p>
       </div>
     </div>
   );
