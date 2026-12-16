@@ -243,8 +243,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <Layers className="text-white w-6 h-6" />
             </div>
             <div>
-                <h1 className="text-xl font-bold text-white tracking-tight">Slicer 3D</h1>
-                <p className="text-[10px] text-slate-500">Professional Slicing</p>
+                <h1 className="text-xl font-bold text-white tracking-tight">Slicer Forge</h1>
+                <p className="text-[10px] text-slate-500">3D Slicing &amp; CAM Studio</p>
             </div>
           </div>
           
@@ -271,6 +271,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
                )}
           </div>
         </div>
+        <p className="mt-3 text-xs leading-relaxed text-slate-300 bg-slate-800/50 border border-slate-700/60 rounded-lg px-3 py-2">
+          SlicerForge bridges 3D mesh slicing, CAM sheet nesting (laser cutting/CNC), and physical stacked assembly right in your browser.
+        </p>
       </div>
 
       <div className="p-6 space-y-8 flex-grow">
@@ -731,7 +734,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       <div className="p-4 border-t border-slate-800 text-center">
-        <p className="text-xs text-slate-600">v1.1.2 &copy; 2025 Slicer 3D</p>
+        <p className="text-xs text-slate-600">v1.1.2 &copy; 2025 Slicer Forge</p>
       </div>
     </div>
   );

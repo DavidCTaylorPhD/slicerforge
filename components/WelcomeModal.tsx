@@ -453,13 +453,15 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
                 <div>
                   <div className="flex items-center space-x-2">
                     <h2 className="text-lg font-black text-white tracking-tight">
-                      SLICER <span className="text-indigo-400">3D</span>
+                      SLICER <span className="text-indigo-400">FORGE</span>
                     </h2>
                     <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-700/50">
                       CAM Slicer 4.28
                     </span>
                   </div>
-                  <p className="text-xs text-slate-400">Digital 3D Slicing, CAM Toolpath Nesting & Physical Assembly</p>
+                  <p className="text-xs text-slate-400">
+                    SlicerForge bridges 3D mesh slicing, CAM sheet nesting (laser cutting/CNC), and physical stacked assembly right in your browser.
+                  </p>
                 </div>
               </div>
 

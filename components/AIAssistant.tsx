@@ -24,12 +24,33 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ modelStats, material, 
   const [followUpLoading, setFollowUpLoading] = useState(false);
   const [chatTurns, setChatTurns] = useState<ChatTurn[]>([]);
 
+  const parseApiResponse = async (res: Response): Promise<Record<string, any>> => {
+    const rawText = await res.text();
+    let data: Record<string, any> = {};
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        const snippet = rawText.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+        throw new Error(
+          res.ok
+            ? 'Received an unexpected non-JSON response from the AI service.'
+            : `AI service error (${res.status}): ${snippet || 'Server error occurred.'}`
+        );
+      }
+    }
+    if (!res.ok) {
+      throw new Error(typeof data.error === 'string' && data.error ? data.error : `AI request failed (${res.status}).`);
+    }
+    return data;
+  };
+
   const captureViewportSnapshot = (): string | undefined => {
     try {
       const canvas = document.querySelector('[data-slicer-3d-canvas="true"] canvas') as HTMLCanvasElement | null;
       if (!canvas) return undefined;
-      // Downscale slightly if needed by drawing onto a lightweight offscreen canvas
-      const maxDim = 640;
+      // Keep payload lightweight for fast serverless processing
+      const maxDim = 512;
       const scale = Math.min(1, maxDim / Math.max(canvas.width || 1, canvas.height || 1));
       const w = Math.max(1, Math.round(canvas.width * scale));
       const h = Math.max(1, Math.round(canvas.height * scale));
@@ -39,7 +60,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ modelStats, material, 
       const ctx = offscreen.getContext('2d');
       if (!ctx) return undefined;
       ctx.drawImage(canvas, 0, 0, w, h);
-      return offscreen.toDataURL('image/jpeg', 0.82);
+      return offscreen.toDataURL('image/jpeg', 0.72);
     } catch {
       return undefined;
     }
@@ -65,10 +86,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ modelStats, material, 
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to analyze model.');
-      }
+      const data = await parseApiResponse(res);
 
       setAdvice(data.explanation || null);
       setTips(Array.isArray(data.fabricationTips) ? data.fabricationTips : []);
@@ -109,10 +127,7 @@ export const AIAssistant: React.FC<AIAssistantProps> = ({ modelStats, material, 
         }),
       });
 
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Follow-up failed.');
-      }
+      const data = await parseApiResponse(res);
 
       if (data.interactionId) setInteractionId(data.interactionId);
       setChatTurns((prev) => [...prev, { role: 'assistant', text: data.answer || '' }]);

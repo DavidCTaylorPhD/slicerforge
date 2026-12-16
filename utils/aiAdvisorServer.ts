@@ -7,10 +7,7 @@ export function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return null;
   if (!cachedAi || cachedApiKey !== apiKey) {
-    cachedAi = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-    });
+    cachedAi = new GoogleGenAI({ apiKey });
     cachedApiKey = apiKey;
   }
   return cachedAi;
@@ -48,6 +45,40 @@ function parseImageDataUrl(dataUrl: unknown): { mimeType: string; data: string }
   return { mimeType: match[1], data: match[2] };
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(Object.assign(new Error('AI advisor request timed out. Please try again.'), { status: 504 }));
+    }, ms);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
+function parseAdviceJson(rawText: string): {
+  recommendedAxis?: string;
+  recommendedCount?: number;
+  explanation?: string;
+  fabricationTips?: string[];
+} {
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    const match = rawText.match(/```json\s*([\s\S]*?)\s*```/) || rawText.match(/(\{[\s\S]*\})/);
+    if (match) {
+      return JSON.parse(match[1]);
+    }
+    throw new Error('AI returned an invalid JSON structure.');
+  }
+}
+
 export async function processSliceAdviceRequest(rawBody: unknown): Promise<{
   status: number;
   payload: Record<string, unknown>;
@@ -57,12 +88,12 @@ export async function processSliceAdviceRequest(rawBody: unknown): Promise<{
     return {
       status: 503,
       payload: {
-        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in Settings > Secrets.',
+        error: 'Gemini API key is not configured on the server. Add GEMINI_API_KEY in your environment settings.',
       },
     };
   }
 
-  const body = (rawBody || {}) as SliceAdviceBody;
+  const body = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as SliceAdviceBody;
   const question = typeof body.question === 'string' ? body.question.trim() : '';
   const prevId =
     typeof body.previousInteractionId === 'string' && body.previousInteractionId.length <= 256
@@ -76,17 +107,20 @@ export async function processSliceAdviceRequest(rawBody: unknown): Promise<{
       }
 
       const systemInstruction =
-        'You are Slicer 3D CAM Advisor, an expert in 3D-to-2D laser cutting and CNC stacked panel fabrication. ' +
+        'You are Slicer Forge CAM Advisor, an expert in 3D-to-2D laser cutting and CNC stacked panel fabrication. ' +
         'Give concise, practical answers (2-4 sentences) about slice axes, kerf compensation, holding tabs, interlocking joints, and sheet nesting.';
 
-      const interaction = await ai.interactions.create({
-        model: 'gemini-4-hydrogen',
-        input: question,
-        previous_interaction_id: prevId,
-        system_instruction: systemInstruction,
-        generation_config: { thinking_level: 'low' },
-        store: true,
-      });
+      const interaction = await withTimeout(
+        ai.interactions.create({
+          model: 'gemini-4-hydrogen',
+          input: question,
+          previous_interaction_id: prevId,
+          system_instruction: systemInstruction,
+          generation_config: { thinking_level: 'low' },
+          store: true,
+        }),
+        25_000
+      );
 
       return {
         status: 200,
@@ -151,54 +185,52 @@ export async function processSliceAdviceRequest(rawBody: unknown): Promise<{
         ]
       : promptText;
 
-    const interaction = await ai.interactions.create({
-      model: 'gemini-4-hydrogen',
-      input,
-      system_instruction:
-        'You are Slicer 3D CAM Advisor, a precision laser cutting and CNC panel fabrication engineer. Return structured JSON matching the requested schema.',
-      generation_config: { thinking_level: 'medium' },
-      store: true,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            recommendedAxis: {
-              type: 'string',
-              enum: ['x', 'y', 'z'],
-              description: 'Optimal slicing axis (x, y, or z).',
+    const interaction = await withTimeout(
+      ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        input,
+        system_instruction:
+          'You are Slicer Forge CAM Advisor, a precision laser cutting and CNC panel fabrication engineer. Return structured JSON matching the requested schema.',
+        generation_config: { thinking_level: 'low' },
+        store: true,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              recommendedAxis: {
+                type: 'string',
+                enum: ['x', 'y', 'z'],
+                description: 'Optimal slicing axis (x, y, or z).',
+              },
+              recommendedCount: {
+                type: 'integer',
+                description: 'Recommended number of slices between 5 and 50.',
+              },
+              explanation: {
+                type: 'string',
+                description: 'Clear 2-3 sentence rationale referencing geometry and visual features.',
+              },
+              fabricationTips: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '2-3 actionable laser/CNC tips (tabs, kerf, interlocking joints).',
+              },
             },
-            recommendedCount: {
-              type: 'integer',
-              description: 'Recommended number of slices between 5 and 50.',
-            },
-            explanation: {
-              type: 'string',
-              description: 'Clear 2-3 sentence rationale referencing geometry and visual features.',
-            },
-            fabricationTips: {
-              type: 'array',
-              items: { type: 'string' },
-              description: '2-3 actionable laser/CNC tips (tabs, kerf, interlocking joints).',
-            },
+            required: ['recommendedAxis', 'recommendedCount', 'explanation', 'fabricationTips'],
           },
-          required: ['recommendedAxis', 'recommendedCount', 'explanation', 'fabricationTips'],
         },
-      },
-    });
+      }),
+      25_000
+    );
 
     const rawText = interaction.output_text?.trim();
     if (!rawText) {
       return { status: 502, payload: { error: 'Empty response from AI model.' } };
     }
 
-    const parsed = JSON.parse(rawText) as {
-      recommendedAxis?: string;
-      recommendedCount?: number;
-      explanation?: string;
-      fabricationTips?: string[];
-    };
+    const parsed = parseAdviceJson(rawText);
 
     const axisLower = String(parsed.recommendedAxis || 'y').toLowerCase();
     const safeAxis = axisLower === 'x' || axisLower === 'y' || axisLower === 'z' ? axisLower : 'y';

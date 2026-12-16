@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express, { type Request, type Response } from 'express';
-import { processSliceAdviceRequest } from './utils/aiAdvisorServer';
+import { processSliceAdviceRequest } from './utils/aiAdvisorServer.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,8 +18,13 @@ async function startServer() {
   });
 
   app.post('/api/ai/slice-advice', async (req: Request, res: Response) => {
-    const result = await processSliceAdviceRequest(req.body);
-    res.status(result.status).json(result.payload);
+    try {
+      const result = await processSliceAdviceRequest(req.body);
+      res.status(result.status).json(result.payload);
+    } catch (err) {
+      console.error('Express AI route error:', err);
+      res.status(500).json({ error: 'Internal server error while processing AI request.' });
+    }
   });
 
   // Prevent SPA HTML fallback from causing MIME-type errors on non-Vercel hosts
@@ -43,7 +48,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Slicer 3D server running on http://0.0.0.0:${PORT}`);
+    console.log(`Slicer Forge server running on http://0.0.0.0:${PORT}`);
   });
 }
 

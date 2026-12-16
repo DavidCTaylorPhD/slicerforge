@@ -179,14 +179,17 @@ const App: React.FC = () => {
   }, [isPlaying, state.slices.length]);
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      setFile(e.target.files[0]);
+    const selectedFile = e.target.files?.[0];
+    if (selectedFile) {
+      setFile(selectedFile);
       resetAppState(initialAppState);
       setOriginalGeometry(null);
       setLowPolyGeometry(null);
       setIsLowPoly(false);
       setError(null); 
       setActiveDemoModel(null);
+      setActiveTab('3d');
+      e.target.value = '';
     }
   };
 
@@ -531,7 +534,7 @@ const App: React.FC = () => {
             <div className="p-6 border-b border-slate-800 flex justify-between items-center">
               <div className="flex items-center space-x-3">
                 <BookOpen className="w-6 h-6 text-indigo-400" />
-                <h2 className="text-xl font-bold text-white">How to Use Slicer 3D</h2>
+                <h2 className="text-xl font-bold text-white">How to Use Slicer Forge</h2>
               </div>
               <button onClick={() => setShowUserGuide(false)} className="text-slate-400 hover:text-white transition-colors">
                 <X className="w-6 h-6" />
@@ -782,8 +785,8 @@ const App: React.FC = () => {
                 </>
             )}
 
-            {activeTab === 'sheets' && (
-                <div className="w-full h-full bg-slate-950 flex flex-col overflow-hidden">
+            {sheets.length > 0 && (
+                <div className={activeTab === 'sheets' ? 'w-full h-full bg-slate-950 flex flex-col overflow-hidden' : 'hidden'}>
                     <SheetViewer 
                         sheets={sheets} 
                         slices={state.slices} 

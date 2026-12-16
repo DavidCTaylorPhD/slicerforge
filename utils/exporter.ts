@@ -330,8 +330,7 @@ export const generatePDF = (sheets: Sheet[], slices: Slice[], axis: Axis, unit: 
             doc.line(cx, cy - mark, cx, cy + mark);
 
             // Text Label (Blue)
-            let label = item.id.toString();
-            if (!Number.isInteger(item.id)) label = parseFloat(item.id.toFixed(2)).toString();
+            const label = formatPartLabel(item.id);
             
             const fontSizeMm = calculateFontSizeFromRadius(radius, label);
             
@@ -355,7 +354,7 @@ export const generatePDF = (sheets: Sheet[], slices: Slice[], axis: Axis, unit: 
         doc.text(`Sheet ${sheet.id + 1} - ${unit.toUpperCase()}`, 5, 5);
     });
 
-    doc.save('slicer-3d-layout.pdf');
+    doc.save('slicer-forge-layout.pdf');
 };
 
 export const generateSVG = (sheets: Sheet[], slices: Slice[], axis: Axis, unit: 'mm' | 'in', subtractiveConfig?: SubtractiveConfig): string => {
@@ -798,7 +797,7 @@ export const generateGCode = (
     const mo = subtractiveConfig?.machineOrigin || 'bottom-left';
     const fmt = (n: number) => n.toFixed(3);
 
-    lines.push(`; Slicer 3D CAM G-Code Export`);
+    lines.push(`; Slicer Forge CAM G-Code Export`);
     lines.push(`; Mode: ${opts.machineMode.toUpperCase()} | Origin: ${mo} | Units: ${unit.toUpperCase()}`);
     lines.push(unit === 'in' ? 'G20 ; Inches' : 'G21 ; Millimeters');
     lines.push('G90 ; Absolute positioning');
@@ -950,7 +949,7 @@ export const generateCAMZipBundle = async (
         'manifest.json',
         JSON.stringify(
             {
-                app: 'Slicer 3D',
+                app: 'Slicer Forge',
                 exportedAt: new Date().toISOString(),
                 unit,
                 sliceAxis: axis,

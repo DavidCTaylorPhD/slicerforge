@@ -290,6 +290,12 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
       if (next.length !== prev.length) changed = true;
       return changed ? next : prev;
     });
+
+    setSelectedPart(prev => {
+      if (!prev) return null;
+      const stillExists = sheets.some(s => s.id === prev.sheetId && s.items.some(it => it.id === prev.sliceId));
+      return stillExists ? prev : null;
+    });
   }, [sheets]);
 
   const showToast = (msg: string) => {
@@ -978,13 +984,13 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
 
   const handleExportSVG = () => {
     const svgContent = generateSVG(sheets, slices, axis, unit, subtractiveConfig);
-    downloadFile(svgContent, 'slicer-3d-subtractive-cam.svg', 'image/svg+xml');
+    downloadFile(svgContent, 'slicer-forge-subtractive-cam.svg', 'image/svg+xml');
     showToast('Exported CAM-Ready SVG with color layers & holding tabs!');
   };
 
   const handleExportDXF = () => {
     const dxfContent = generateDXF(sheets, slices, axis, subtractiveConfig);
-    downloadFile(dxfContent, 'slicer-3d-subtractive-cam.dxf', 'application/dxf');
+    downloadFile(dxfContent, 'slicer-forge-subtractive-cam.dxf', 'application/dxf');
     showToast('Exported AutoCAD DXF with 05_HOLDING_TABS & inside/outside cut layers!');
   };
 
@@ -994,7 +1000,7 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
 
   const handleExportGCode = () => {
     const gcode = generateGCode(sheets, slices, axis, unit, subtractiveConfig, gcodeOptions);
-    downloadFile(gcode, `slicer-3d-${gcodeOptions.machineMode}.nc`, 'text/plain');
+    downloadFile(gcode, `slicer-forge-${gcodeOptions.machineMode}.nc`, 'text/plain');
     showToast(`Exported ${gcodeOptions.machineMode.toUpperCase()} G-Code (.nc) with ${holdingTabs.length} holding tab breaks!`);
   };
 
@@ -1003,7 +1009,7 @@ export const SheetViewer: React.FC<SheetViewerProps> = ({
     setIsZipExporting(true);
     try {
       const blob = await generateCAMZipBundle(sheets, slices, axis, unit, subtractiveConfig, gcodeOptions);
-      downloadFile(blob, `slicer-3d-cam-bundle-${sheets.length}-sheets.zip`, 'application/zip');
+      downloadFile(blob, `slicer-forge-cam-bundle-${sheets.length}-sheets.zip`, 'application/zip');
       showToast(`Downloaded ${sheets.length}-sheet CAM ZIP bundle (SVG + DXF + G-Code)!`);
     } catch (err) {
       console.error('ZIP export error:', err);
